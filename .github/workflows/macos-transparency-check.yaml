@@ -19,14 +19,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 4
+          fetch-depth: 10
       - name: Restore upstream Slint with softbuffer 0.4.8
         if: matrix.variant == 'baseline'
-        run: git checkout HEAD~3 -- internal Cargo.toml
+        run: |
+          port=$(git log --format=%H -1 --grep='^Port the softbuffer surfaces')
+          git checkout "$port~1" -- internal Cargo.toml
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tools/macos-transparency-check
+          workspaces: tools/macos-transparency-check -> ../../target
           key: ${{ matrix.variant }}
       - name: Build
         working-directory: tools/macos-transparency-check
@@ -37,7 +39,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           set +e
-          ./target/debug/macos-transparency-check
+          cargo run --quiet
           code=$?
           set -e
           echo "exit code $code"
