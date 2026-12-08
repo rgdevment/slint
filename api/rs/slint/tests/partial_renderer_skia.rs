@@ -163,6 +163,8 @@ struct SkiaTestSoftwareBuffer {
     last_dirty_region: RefCell<Option<i_slint_core::partial_renderer::DirtyRegion>>,
     /// The age to report for a buffer that exists, instead of 1.
     buffer_age: Cell<Option<u8>>,
+    /// The alpha type to report, instead of opaque.
+    alpha_type: Cell<Option<skia_safe::AlphaType>>,
 }
 
 impl i_slint_renderer_skia::software_surface::RenderBuffer for SkiaTestSoftwareBuffer {
@@ -210,6 +212,10 @@ impl i_slint_renderer_skia::software_surface::RenderBuffer for SkiaTestSoftwareB
 
         Ok(())
     }
+
+    fn alpha_type(&self) -> skia_safe::AlphaType {
+        self.alpha_type.get().unwrap_or(skia_safe::AlphaType::Opaque)
+    }
 }
 
 #[test]
@@ -240,6 +246,38 @@ fn rotated_image() {
 
     // The rotated rect starts at y = 99.99999, which rounds out to row 99.
     assert_skia_repaints(&window, &[(51, 50, 50, 150), (1, 99, 150, 51)]);
+}
+
+#[test]
+fn transparent_window_with_straight_alpha() {
+    slint::slint! {
+        #[edition = "1.20"]
+        export component Ui inherits Window {
+            in property <length> x-pos: 10px;
+            background: transparent;
+            Rectangle {
+                x: root.x-pos;
+                y: 10px;
+                width: 10px;
+                height: 10px;
+                background: #ff000080;
+            }
+        }
+    }
+
+    SKIA_WINDOW.with(|w| w.render_buffer.alpha_type.set(Some(skia_safe::AlphaType::Unpremul)));
+    let (ui, window) = show_in_skia_window(Ui::new, 50, 30);
+
+    let clear = slint::Rgba8Pixel::new(0, 0, 0, 0);
+    let red = slint::Rgba8Pixel::new(255, 0, 0, 0x80);
+    assert_eq!(window.pixel(5, 5), clear);
+    assert_eq!(window.pixel(15, 15), red);
+
+    ui.set_x_pos(30.);
+    assert_skia_repaints(&window, &[(10, 10, 10, 10), (30, 10, 10, 10)]);
+
+    assert_eq!(window.pixel(15, 15), clear);
+    assert_eq!(window.pixel(35, 15), red);
 }
 
 #[test]
