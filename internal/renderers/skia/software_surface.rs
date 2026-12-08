@@ -29,6 +29,43 @@ pub trait RenderBuffer {
             i_slint_core::platform::PlatformError,
         >,
     ) -> Result<(), i_slint_core::platform::PlatformError>;
+
+    /// Returns how the pixels passed to the callback of [`Self::with_buffer`] store alpha.
+    fn alpha_type(&self) -> skia_safe::AlphaType {
+        skia_safe::AlphaType::Opaque
+    }
+
+    /// Asks the buffer to keep the alpha channel when presenting, if `transparent` is true,
+    /// so that the window shows what's behind it.
+    fn set_transparent(
+        &self,
+        _transparent: bool,
+    ) -> Result<(), i_slint_core::platform::PlatformError> {
+        Ok(())
+    }
+}
+
+/// Returns the alpha mode to present a window with, from those the surface supports.
+#[cfg(feature = "softbuffer")]
+fn softbuffer_alpha_mode<D, W>(
+    surface: &softbuffer::Surface<D, W>,
+    transparent: bool,
+) -> softbuffer::AlphaMode
+where
+    D: raw_window_handle::HasDisplayHandle,
+    W: raw_window_handle::HasWindowHandle,
+{
+    use softbuffer::AlphaMode;
+    let candidates: &[AlphaMode] = if transparent {
+        &[AlphaMode::Postmultiplied, AlphaMode::Ignored]
+    } else {
+        &[AlphaMode::Ignored]
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|mode| surface.supports_alpha_mode(*mode))
+        .unwrap_or(AlphaMode::Opaque)
 }
 
 #[cfg(feature = "softbuffer")]
@@ -40,6 +77,11 @@ struct SoftbufferRenderBuffer {
             Arc<dyn raw_window_handle::HasWindowHandle + Send + Sync>,
         >,
     >,
+    alpha_mode: std::cell::Cell<softbuffer::AlphaMode>,
+    opaque_alpha_mode: softbuffer::AlphaMode,
+    transparent_alpha_mode: softbuffer::AlphaMode,
+    /// Set when the alpha mode changed, as the buffer then holds pixels in the old one.
+    needs_full_repaint: std::cell::Cell<bool>,
 }
 
 #[cfg(feature = "softbuffer")]
@@ -65,23 +107,25 @@ impl RenderBuffer for SoftbufferRenderBuffer {
             return Ok(());
         };
 
+        let color_type = match softbuffer::PixelFormat::default() {
+            softbuffer::PixelFormat::Bgra8 => skia_safe::ColorType::BGRA8888,
+            softbuffer::PixelFormat::Rgba8 => skia_safe::ColorType::RGBA8888,
+            format => return Err(format!("Unsupported softbuffer pixel format {format:?}").into()),
+        };
+
         let mut surface = self.surface.borrow_mut();
 
         surface
-            .resize(width, height)
-            .map_err(|e| format!("Error resizing softbuffer surface: {e}"))?;
+            .configure(width, height, self.alpha_mode.get())
+            .map_err(|e| format!("Error configuring softbuffer surface: {e}"))?;
 
         let mut target_buffer = surface
-            .buffer_mut()
+            .next_buffer()
             .map_err(|e| format!("Error retrieving softbuffer rendering buffer: {e}"))?;
 
-        let dirty_region = render_callback(
-            width,
-            height,
-            skia_safe::ColorType::BGRA8888,
-            target_buffer.age(),
-            bytemuck::cast_slice_mut(target_buffer.as_mut()),
-        )?;
+        let age = if self.needs_full_repaint.take() { 0 } else { target_buffer.age() };
+        let dirty_region =
+            render_callback(width, height, color_type, age, target_buffer.data_u8())?;
 
         if let Some(dirty_region) = dirty_region {
             let scale_factor = i_slint_core::lengths::ScaleFactor::new(window.scale_factor());
@@ -106,6 +150,25 @@ impl RenderBuffer for SoftbufferRenderBuffer {
 
         Ok(())
     }
+
+    fn alpha_type(&self) -> skia_safe::AlphaType {
+        match self.alpha_mode.get() {
+            softbuffer::AlphaMode::Postmultiplied => skia_safe::AlphaType::Unpremul,
+            _ => skia_safe::AlphaType::Opaque,
+        }
+    }
+
+    fn set_transparent(
+        &self,
+        transparent: bool,
+    ) -> Result<(), i_slint_core::platform::PlatformError> {
+        let alpha_mode =
+            if transparent { self.transparent_alpha_mode } else { self.opaque_alpha_mode };
+        if self.alpha_mode.replace(alpha_mode) != alpha_mode {
+            self.needs_full_repaint.set(true);
+        }
+        Ok(())
+    }
 }
 
 /// This surface renders into the given window using Skia's software rasterize.
@@ -121,7 +184,7 @@ impl super::Surface for SoftwareSurface {
         display_handle: Arc<dyn raw_window_handle::HasDisplayHandle + Send + Sync>,
         _size: PhysicalWindowSize,
         _requested_graphics_api: Option<RequestedGraphicsAPI>,
-        _transparent: bool,
+        transparent: bool,
     ) -> Result<Self, i_slint_core::platform::PlatformError> {
         let _context = softbuffer::Context::new(display_handle)
             .map_err(|e| format!("Error creating softbuffer context: {e}"))?;
@@ -131,8 +194,21 @@ impl super::Surface for SoftwareSurface {
                 format!("Error creating softbuffer surface: {softbuffer_error}")
             })?;
 
-        let surface_access =
-            Box::new(SoftbufferRenderBuffer { _context, surface: RefCell::new(surface) });
+        let opaque_alpha_mode = softbuffer_alpha_mode(&surface, false);
+        let transparent_alpha_mode = softbuffer_alpha_mode(&surface, true);
+        let alpha_mode = std::cell::Cell::new(if transparent {
+            transparent_alpha_mode
+        } else {
+            opaque_alpha_mode
+        });
+        let surface_access = Box::new(SoftbufferRenderBuffer {
+            _context,
+            surface: RefCell::new(surface),
+            alpha_mode,
+            opaque_alpha_mode,
+            transparent_alpha_mode,
+            needs_full_repaint: Default::default(),
+        });
 
         Ok(Self { render_buffer: surface_access })
     }
@@ -192,6 +268,7 @@ impl super::Surface for SoftwareSurface {
             -> Result<Option<DirtyRegion>, i_slint_core::platform::PlatformError>,
         pre_present_callback: &RefCell<Option<Box<dyn FnMut()>>>,
     ) -> Result<DrawOutcome, i_slint_core::platform::PlatformError> {
+        let alpha_type = self.render_buffer.alpha_type();
         self.render_buffer.with_buffer(
             window,
             size,
@@ -199,7 +276,7 @@ impl super::Surface for SoftwareSurface {
                 let image_info = crate::image_info(
                     (width.get() as i32, height.get() as i32),
                     pixel_format,
-                    skia_safe::AlphaType::Opaque,
+                    alpha_type,
                 );
                 // A scanout buffer may carry padding at the end of each row:
                 // DRM dumb buffers have their pitch aligned by the driver, so a
@@ -232,6 +309,17 @@ impl super::Surface for SoftwareSurface {
     fn use_partial_rendering(&self) -> bool {
         true
     }
+
+    fn presentation_may_use_transparency(&self) -> bool {
+        self.render_buffer.alpha_type() != skia_safe::AlphaType::Opaque
+    }
+
+    fn set_transparent(
+        &self,
+        transparent: bool,
+    ) -> Result<(), i_slint_core::platform::PlatformError> {
+        self.render_buffer.set_transparent(transparent)
+    }
 }
 
 impl<T: RenderBuffer + 'static> From<T> for SoftwareSurface {
@@ -257,5 +345,16 @@ impl<T: RenderBuffer + 'static> RenderBuffer for Rc<T> {
         >,
     ) -> Result<(), i_slint_core::platform::PlatformError> {
         self.as_ref().with_buffer(window, size, render_callback)
+    }
+
+    fn alpha_type(&self) -> skia_safe::AlphaType {
+        self.as_ref().alpha_type()
+    }
+
+    fn set_transparent(
+        &self,
+        transparent: bool,
+    ) -> Result<(), i_slint_core::platform::PlatformError> {
+        self.as_ref().set_transparent(transparent)
     }
 }

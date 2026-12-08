@@ -4,12 +4,13 @@
 //! Delegate the rendering to the [`i_slint_renderer_software::SoftwareRenderer`]
 
 use core::num::NonZeroU32;
-use core::ops::DerefMut;
 use i_slint_core::graphics::Rgb8Pixel;
 use i_slint_core::platform::PlatformError;
 use i_slint_core::renderer::DrawOutcome;
 pub use i_slint_renderer_software::SoftwareRenderer;
-use i_slint_renderer_software::{Argb8888Pixel, RepaintBufferType, TargetPixel};
+use i_slint_renderer_software::{
+    Argb8888Pixel, PremultipliedRgbaColor, RepaintBufferType, TargetPixel,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -40,6 +41,48 @@ impl WinitSoftwareRenderer {
     }
 }
 
+impl WinitSoftwareRenderer {
+    fn render_into<T: TargetPixel>(
+        &self,
+        buffer: &mut [T],
+        stride: usize,
+        width: NonZeroU32,
+        line_by_line: bool,
+    ) -> i_slint_renderer_software::PhysicalRegion {
+        if !line_by_line {
+            return self.renderer.render(buffer, stride);
+        }
+        // SLINT_LINE_BY_LINE is set and this is a debug mode where we also render in a Rgb565Pixel
+        struct FrameBuffer<'a, T> {
+            buffer: &'a mut [T],
+            stride: usize,
+            line: Vec<i_slint_renderer_software::Rgb565Pixel>,
+        }
+        impl<T: TargetPixel> i_slint_renderer_software::LineBufferProvider for FrameBuffer<'_, T> {
+            type TargetPixel = i_slint_renderer_software::Rgb565Pixel;
+            fn process_line(
+                &mut self,
+                line: usize,
+                range: core::ops::Range<usize>,
+                render_fn: impl FnOnce(&mut [Self::TargetPixel]),
+            ) {
+                let line_begin = line * self.stride;
+                let sub = &mut self.line[..range.len()];
+                render_fn(sub);
+                for (dst, src) in self.buffer[line_begin..][range].iter_mut().zip(sub) {
+                    let p = Rgb8Pixel::from(*src);
+                    *dst = T::from_rgb(p.r, p.g, p.b);
+                }
+            }
+        }
+        self.renderer.render_by_line(FrameBuffer {
+            buffer,
+            stride,
+            line: vec![Default::default(); width.get() as usize],
+        })
+    }
+}
+
 impl super::WinitCompatibleRenderer for WinitSoftwareRenderer {
     fn render(&self, window: &i_slint_core::api::Window) -> Result<DrawOutcome, PlatformError> {
         let size = window.size();
@@ -58,12 +101,17 @@ impl super::WinitCompatibleRenderer for WinitSoftwareRenderer {
 
         let winit_window = surface.window().clone();
 
+        let alpha_mode = if surface.supports_alpha_mode(softbuffer::AlphaMode::Ignored) {
+            softbuffer::AlphaMode::Ignored
+        } else {
+            softbuffer::AlphaMode::Opaque
+        };
         surface
-            .resize(width, height)
-            .map_err(|e| format!("Error resizing softbuffer surface: {e}"))?;
+            .configure(width, height, alpha_mode)
+            .map_err(|e| format!("Error configuring softbuffer surface: {e}"))?;
 
         let mut target_buffer = surface
-            .buffer_mut()
+            .next_buffer()
             .map_err(|e| format!("Error retrieving softbuffer rendering buffer: {e}"))?;
 
         let age = target_buffer.age();
@@ -73,37 +121,35 @@ impl super::WinitCompatibleRenderer for WinitSoftwareRenderer {
             _ => RepaintBufferType::NewBuffer,
         });
 
-        let region = if std::env::var_os("SLINT_LINE_BY_LINE").is_none() {
-            let buffer: &mut [Argb8888Pixel] = bytemuck::cast_slice_mut(target_buffer.deref_mut());
-            self.renderer.render(buffer, width.get() as usize)
-        } else {
-            // SLINT_LINE_BY_LINE is set and this is a debug mode where we also render in a Rgb565Pixel
-            struct FrameBuffer<'a> {
-                buffer: &'a mut [u32],
-                line: Vec<i_slint_renderer_software::Rgb565Pixel>,
-            }
-            impl i_slint_renderer_software::LineBufferProvider for FrameBuffer<'_> {
-                type TargetPixel = i_slint_renderer_software::Rgb565Pixel;
-                fn process_line(
-                    &mut self,
-                    line: usize,
-                    range: core::ops::Range<usize>,
-                    render_fn: impl FnOnce(&mut [Self::TargetPixel]),
-                ) {
-                    let line_begin = line * self.line.len();
-                    let sub = &mut self.line[..range.len()];
-                    render_fn(sub);
-                    for (dst, src) in self.buffer[line_begin..][range].iter_mut().zip(sub) {
-                        let p = Rgb8Pixel::from(*src);
-                        *dst = Argb8888Pixel::from_rgb(p.r, p.g, p.b).0;
-                    }
+        let stride = target_buffer.byte_stride().get() as usize / 4;
+        let bytes = target_buffer.data_u8();
+        let line_by_line = std::env::var_os("SLINT_LINE_BY_LINE").is_some();
+        let region = match softbuffer::PixelFormat::default() {
+            softbuffer::PixelFormat::Bgra8 => self.render_into::<Argb8888Pixel>(
+                bytemuck::cast_slice_mut(bytes),
+                stride,
+                width,
+                line_by_line,
+            ),
+            softbuffer::PixelFormat::Rgba8 => self.render_into::<PremultipliedRgbaColor>(
+                bytemuck::cast_slice_mut(bytes),
+                stride,
+                width,
+                line_by_line,
+            ),
+            format => return Err(format!("Unsupported softbuffer pixel format {format:?}").into()),
+        };
+
+        // Softbuffer requires every pixel to be opaque in this mode.
+        if alpha_mode == softbuffer::AlphaMode::Opaque {
+            for (pos, size) in region.iter() {
+                for y in pos.y as usize..(pos.y as usize + size.height as usize) {
+                    let row =
+                        &mut bytes[(y * stride + pos.x as usize) * 4..][..size.width as usize * 4];
+                    row.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 0xff);
                 }
             }
-            self.renderer.render_by_line(FrameBuffer {
-                buffer: &mut target_buffer,
-                line: vec![Default::default(); width.get() as usize],
-            })
-        };
+        }
 
         let damage = region
             .iter()
