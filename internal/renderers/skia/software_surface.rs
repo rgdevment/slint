@@ -65,23 +65,30 @@ impl RenderBuffer for SoftbufferRenderBuffer {
             return Ok(());
         };
 
+        let color_type = match softbuffer::PixelFormat::default() {
+            softbuffer::PixelFormat::Bgra8 => skia_safe::ColorType::BGRA8888,
+            softbuffer::PixelFormat::Rgba8 => skia_safe::ColorType::RGBA8888,
+            format => return Err(format!("Unsupported softbuffer pixel format {format:?}").into()),
+        };
+
         let mut surface = self.surface.borrow_mut();
 
+        let alpha_mode = if surface.supports_alpha_mode(softbuffer::AlphaMode::Ignored) {
+            softbuffer::AlphaMode::Ignored
+        } else {
+            softbuffer::AlphaMode::Opaque
+        };
         surface
-            .resize(width, height)
-            .map_err(|e| format!("Error resizing softbuffer surface: {e}"))?;
+            .configure(width, height, alpha_mode)
+            .map_err(|e| format!("Error configuring softbuffer surface: {e}"))?;
 
         let mut target_buffer = surface
-            .buffer_mut()
+            .next_buffer()
             .map_err(|e| format!("Error retrieving softbuffer rendering buffer: {e}"))?;
 
-        let dirty_region = render_callback(
-            width,
-            height,
-            skia_safe::ColorType::BGRA8888,
-            target_buffer.age(),
-            bytemuck::cast_slice_mut(target_buffer.as_mut()),
-        )?;
+        let age = target_buffer.age();
+        let dirty_region =
+            render_callback(width, height, color_type, age, target_buffer.data_u8())?;
 
         if let Some(dirty_region) = dirty_region {
             let scale_factor = i_slint_core::lengths::ScaleFactor::new(window.scale_factor());
