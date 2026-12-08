@@ -1,0 +1,54 @@
+# Copyright © SixtyFPS GmbH <info@slint.dev>
+# SPDX-License-Identifier: MIT
+
+name: macOS transparency check
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/macos-transparency-check]
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+        variant: [fixed, baseline]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 4
+      - name: Restore upstream Slint with softbuffer 0.4.8
+        if: matrix.variant == 'baseline'
+        run: git checkout HEAD~3 -- internal Cargo.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/macos-transparency-check
+          key: ${{ matrix.variant }}
+      - name: Build
+        working-directory: tools/macos-transparency-check
+        run: cargo build
+      - name: Run
+        working-directory: tools/macos-transparency-check
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set +e
+          ./target/debug/macos-transparency-check
+          code=$?
+          set -e
+          echo "exit code $code"
+          if [ "${{ matrix.variant }}" = baseline ]; then
+            test "$code" -eq 1
+          else
+            test "$code" -eq 0 -o "$code" -eq 2
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: capture-${{ matrix.os }}-${{ matrix.variant }}
+          path: ${{ runner.temp }}/macos-transparency-check.png
+          if-no-files-found: ignore
