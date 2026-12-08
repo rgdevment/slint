@@ -42,6 +42,14 @@ fn main() {
     behind.show().unwrap();
     probe.show().unwrap();
 
+    #[cfg(target_os = "macos")]
+    {
+        let probe_weak = probe.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(500), move || {
+            mac::remove_shadow(probe_weak.unwrap().window());
+        });
+    }
+
     let exit_code = Rc::new(Cell::new(FAILED));
     let probe_weak = probe.as_weak();
     let code = exit_code.clone();
@@ -108,7 +116,11 @@ mod mac {
     }
 
     fn is_near(p: Rgba, (r, g, b): (u8, u8, u8)) -> bool {
-        p.0.abs_diff(r) <= 24 && p.1.abs_diff(g) <= 24 && p.2.abs_diff(b) <= 24
+        p.0.abs_diff(r) <= 12 && p.1.abs_diff(g) <= 12 && p.2.abs_diff(b) <= 12
+    }
+
+    pub fn remove_shadow(window: &slint::Window) {
+        ns_window(window).setHasShadow(false);
     }
 
     pub fn check_in_process(window: &slint::Window) -> bool {
@@ -187,7 +199,7 @@ mod mac {
         );
         ok &= report(
             "screen shows red over green on the right",
-            is_near(right, (128, 128, 0)),
+            is_near(right, (128, 127, 0)),
             format!("{right:?}"),
         );
         Some(ok)
